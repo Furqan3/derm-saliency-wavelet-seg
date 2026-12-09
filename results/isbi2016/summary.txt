@@ -1,0 +1,6 @@
+precision  94.50
+recall     74.81
+error      9.00
+dsc        80.80
+hm         27.62
+xor        46.40

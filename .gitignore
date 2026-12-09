@@ -1,0 +1,9 @@
+# datasets (download them, see README)
+data/
+
+# generated masks (can be recreated with run.py)
+results/*/masks/
+
+__pycache__/
+*.pyc
+.ipynb_checkpoints/
