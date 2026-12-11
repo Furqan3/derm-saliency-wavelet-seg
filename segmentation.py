@@ -5,7 +5,7 @@ Based on: Hu et al., "Automatic segmentation of dermoscopy images using saliency
 combined with adaptive thresholding based on wavelet transform" (2020).
 
 Pipeline:
-    1. remove hair (and the black frame some ISBI images have)
+    1. remove hair, the black frame and color charts (ISBI)
     2. color saliency map      (superpixels + sparse reconstruction error)
     3. brightness saliency map (blue channel compared with border patches)
     4. fusion = 0.32 * color + 0.68 * brightness
@@ -18,6 +18,8 @@ import numpy as np
 import cv2
 import pywt
 from scipy import ndimage
+from scipy.sparse import csr_matrix
+from scipy.sparse.csgraph import dijkstra
 from skimage.segmentation import slic
 from skimage.filters import threshold_otsu
 from sklearn.linear_model import Lasso
@@ -32,11 +34,11 @@ BETA = 0.68           # weight of brightness saliency
 PATCH_SIZE = 13       # W  (brightness saliency)
 PATCH_STRIDE = 11     # tau1
 LASSO_LAMBDA = 0.01   # sparsity in sparse coding
-K1 = 4                # clusters for background template
+BNDCON_SIGMA = 10     # sigma for geodesic distance in boundary connectivity (Zhu et al.)
 K2 = 8                # clusters for error propagation
 TAU = 0.5             # weight in error propagation
 SLIC_SCALES = [100, 200, 300]   # number of superpixels for multi-scale
-HIST_SMOOTH_LEVEL = 5  # wavelet levels for smoothing the histogram
+HIST_SMOOTH_LEVEL = 2  # wavelet levels for smoothing the histogram (paper: two times)
 WORK_SIZE = 512       # images are resized so the longer side is this size
 
 
@@ -96,6 +98,81 @@ def remove_dark_frame(img):
     return out, frame
 
 
+def fit_circle(xs, ys):
+    """Least squares circle fit. Returns center, radius and mean error."""
+    A = np.column_stack([xs, ys, np.ones(len(xs))])
+    b = xs ** 2 + ys ** 2
+    (a1, a2, a3), *_ = np.linalg.lstsq(A, b, rcond=None)
+    cx, cy = a1 / 2, a2 / 2
+    r = np.sqrt(a3 + cx ** 2 + cy ** 2)
+    err = np.abs(np.sqrt((xs - cx) ** 2 + (ys - cy) ** 2) - r).mean()
+    return cx, cy, r, err
+
+
+def remove_color_chart(img):
+    """
+    Some ISBI images have a color calibration chart: a colored disk cut by the
+    image border. As in the paper (Basalamah et al.) we look for a partial circle
+    and replace it with healthy skin color. Returns new image and the chart mask.
+    1. candidate = blue / green or very saturated pixels (skin and lesions are
+       red / brown and not so saturated) whose color is far from the typical
+       skin color (median of the image border)
+    2. keep regions that touch the border and are big enough
+    3. keep only regions whose edge (inside the image) fits a circle well
+    """
+    h, w = img.shape[:2]
+    lab = cv2.cvtColor(img, cv2.COLOR_RGB2LAB).astype(np.float64) - [0, 128, 128]
+    b = max(5, min(h, w) // 10)
+    border = np.concatenate([lab[:b].reshape(-1, 3), lab[-b:].reshape(-1, 3),
+                             lab[:, :b].reshape(-1, 3), lab[:, -b:].reshape(-1, 3)])
+    skin = np.median(border, axis=0)
+    dist = np.sqrt(((lab[:, :, 1:] - skin[1:]) ** 2).sum(axis=2))      # color only (a, b)
+    blue_green = (lab[:, :, 1] < 0) | (lab[:, :, 2] < 0)
+    chroma = np.sqrt(lab[:, :, 1] ** 2 + lab[:, :, 2] ** 2)
+    very_colorful = chroma > 50                                        # e.g. orange charts
+    cand = ((dist > 25) & (blue_green | very_colorful)).astype(np.uint8)
+    cand = cv2.morphologyEx(cand, cv2.MORPH_OPEN, np.ones((5, 5), np.uint8))
+
+    labeled, n = ndimage.label(cand)
+    chart = np.zeros((h, w), bool)
+    m = 5
+    for i in range(1, n + 1):
+        region = labeled == i
+        if region.sum() < 0.005 * h * w:
+            continue
+        if not (region[:m].any() or region[-m:].any() or region[:, :m].any() or region[:, -m:].any()):
+            continue
+
+        # use the convex hull, so a ring shaped chart becomes a full disk
+        cnt, _ = cv2.findContours(region.astype(np.uint8), cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        hull = cv2.convexHull(max(cnt, key=len))
+        disk = np.zeros((h, w), np.uint8)
+        cv2.fillPoly(disk, [hull], 1)
+
+        # edge points of the disk that are not on the image border
+        cnt, _ = cv2.findContours(disk, cv2.RETR_EXTERNAL, cv2.CHAIN_APPROX_NONE)
+        pts = cnt[0][:, 0, :].astype(np.float64)
+        inside = (pts[:, 0] > m) & (pts[:, 0] < w - 1 - m) & (pts[:, 1] > m) & (pts[:, 1] < h - 1 - m)
+        pts = pts[inside]
+        if len(pts) < 20:
+            continue
+
+        cx, cy, r, err = fit_circle(pts[:, 0], pts[:, 1])
+        if err < 0.08 * r and 0.05 * max(h, w) < r < 0.6 * max(h, w):
+            chart |= disk > 0
+
+    if not chart.any():
+        return img, chart
+
+    chart = cv2.dilate(chart.astype(np.uint8), np.ones((9, 9), np.uint8)) > 0
+    gray = cv2.cvtColor(img, cv2.COLOR_RGB2GRAY)
+    rest = ~chart
+    bright = img[rest][gray[rest] > np.median(gray[rest])]
+    out = img.copy()
+    out[chart] = np.median(bright, axis=0).astype(np.uint8)
+    return out, chart
+
+
 # ---------------------------------------------------------------------------
 # 2. Color saliency (simplified version of Ahn et al.)
 # ---------------------------------------------------------------------------
@@ -116,48 +193,59 @@ def superpixel_features(lab, labels):
     return feats
 
 
-def background_template(labels, feats):
+def boundary_connectivity(labels, lab_means):
     """
-    Find superpixels that are background (healthy skin).
-    Superpixels are grouped by color with k-means (K1 = 4). For each group we
-    compute boundary connectivity = (pixels on image border) / sqrt(area).
-    Background groups touch the border a lot, the lesion does not.
+    Boundary connectivity of every superpixel (Zhu et al. 2014, ref. [46]):
+        BndCon(p) = Len_bnd(p) / sqrt(Area(p))
+    Area(p)    = sum over all superpixels q of exp(-d(p,q)^2 / (2 sigma^2))
+    Len_bnd(p) = the same sum but only over superpixels on the image border
+    d(p,q) is the geodesic distance: shortest path between p and q in the graph
+    of neighbouring superpixels, where an edge costs the Lab color difference.
+    Skin is connected to the border by similar colors -> high BndCon.
     """
-    h, w = labels.shape
-    n = len(feats)
+    n = len(lab_means)
 
-    km = KMeans(n_clusters=K1, n_init=5, random_state=0).fit(feats[:, 0:3])
-    group_of_sp = km.labels_
-    group_map = group_of_sp[labels]
+    # neighbouring superpixels (right and down neighbours of every pixel)
+    pairs = np.concatenate([
+        np.stack([labels[:, :-1].ravel(), labels[:, 1:].ravel()], axis=1),
+        np.stack([labels[:-1, :].ravel(), labels[1:, :].ravel()], axis=1)])
+    pairs = np.unique(pairs[pairs[:, 0] != pairs[:, 1]], axis=0)
 
-    border = np.zeros((h, w), bool)
-    border[0, :] = border[-1, :] = border[:, 0] = border[:, -1] = True
+    cost = np.linalg.norm(lab_means[pairs[:, 0]] - lab_means[pairs[:, 1]], axis=1) + 1e-6
+    graph = csr_matrix((cost, (pairs[:, 0], pairs[:, 1])), shape=(n, n))
+    geo = dijkstra(graph, directed=False)
 
-    bndcon = np.zeros(K1)
-    for g in range(K1):
-        area = (group_map == g).sum()
-        on_border = (group_map[border] == g).sum()
-        bndcon[g] = on_border / np.sqrt(area + 1e-6)
+    sim = np.exp(-geo ** 2 / (2 * BNDCON_SIGMA ** 2))
+    on_border = np.zeros(n, bool)
+    on_border[np.unique(np.concatenate([labels[0], labels[-1], labels[:, 0], labels[:, -1]]))] = True
 
-    border_sp = np.unique(labels[border])
-    bg_groups = np.where(bndcon > 1.0)[0]
-    if len(bg_groups) == 0:
-        bg_groups = [np.argmax(bndcon)]
+    area = sim.sum(axis=1)
+    len_bnd = sim[:, on_border].sum(axis=1)
+    return len_bnd / np.sqrt(area), on_border
 
-    bg = [i for i in border_sp if group_of_sp[i] in bg_groups]
+
+def background_template(labels, lab_means):
+    """
+    Background template = superpixels on the image border, without the ones
+    that belong to the lesion: we keep only superpixels with high boundary
+    connectivity (background probability 1 - exp(-BndCon^2 / 2) > 0.5,
+    as in Zhu et al.). A lesion touching the border has low BndCon.
+    """
+    bndcon, on_border = boundary_connectivity(labels, lab_means)
+    bg_prob = 1 - np.exp(-bndcon ** 2 / 2)
+    bg = np.where(on_border & (bg_prob > 0.5))[0]
     if len(bg) < 3:              # fallback: use every border superpixel
-        bg = list(border_sp)
-    return np.array(bg), group_of_sp
+        bg = np.where(on_border)[0]
+    return bg
 
 
 def color_saliency_one_scale(img, lab, n_segments):
     labels = slic(img, n_segments=n_segments, compactness=10, start_label=0)
     feats = superpixel_features(lab, labels)
+    bg_idx = background_template(labels, feats[:, 0:3])
 
     # scale features so color and position are on similar range
     feats[:, 0:3] = feats[:, 0:3] / 100.0
-
-    bg_idx, _ = background_template(labels, feats)
     D = feats[bg_idx]                                   # dictionary (n_bg x 5)
 
     # sparse coding: reconstruct each superpixel from the background
@@ -283,10 +371,11 @@ def postprocess(mask):
         return mask.astype(np.uint8)
 
     # gaussian mask: regions near the image center get higher weight, eq. (8)
-    h, w = mask.shape
-    ys, xs = np.mgrid[0:h, 0:w]
-    theta = 0.1
-    gm = np.exp(-(((xs - w / 2) / w) ** 2 + ((ys - h / 2) / h) ** 2) / theta)
+    # GM = exp(-1/theta * ((x - xc)^2 / r + (y - yc)^2 / c)),  theta = 0.01 L
+    r, c = mask.shape
+    xs, ys = np.mgrid[0:r, 0:c]          # x = row, y = column
+    theta = 0.01 * max(r, c)             # L = length of the longer side
+    gm = np.exp(-((xs - r / 2) ** 2 / r + (ys - c / 2) ** 2 / c) / theta)
 
     scores = ndimage.sum(gm, labeled, index=range(1, n + 1))
     best = np.argmax(scores) + 1
@@ -309,6 +398,8 @@ def segment(img_rgb, return_steps=False):
     img = resize_image(img_rgb)
     img = remove_hair(img)
     img, frame = remove_dark_frame(img)
+    img, chart = remove_color_chart(img)
+    frame = frame | chart              # pixels that are not skin or lesion
 
     c_sal = color_saliency(img)
     b_sal = brightness_saliency(img)
