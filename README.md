@@ -66,12 +66,27 @@ removes them with circle detection, not done here) and very low contrast lesions
 PH2 masks are upscaled from 256x256, which costs a little accuracy at the borders.
 
 ## Differences from the paper
-- Color saliency is a simplified version of Ahn et al. (no graph-based propagation,
-  boundary connectivity computed on color clusters).
-- Hair removal is a simple black-hat + inpaint instead of DullRazor.
-- Added black frame removal (many ISBI images have a dark circular border).
-- Threshold: histogram smoothed with 5 wavelet levels instead of 2 and the
-  threshold is the deepest valley ("global local minimum"); frame pixels are left
-  out of the histogram. With 2 levels the histogram still had many small bumps
-  and DSC dropped to ~78 on both datasets.
-- Gaussian center weight uses normalized coordinates (theta = 0.1).
+
+| Component | Our code | Hu et al. (2020) | Match |
+|---|---|---|---|
+| Hair removal | Black-hat filter + inpainting | Lee et al. (DullRazor) | Different |
+| Image resizing | Longer side resized to 512 px | Not specified | Added |
+| Dark frame removal | Black microscope border replaced with skin color, left out of the threshold histogram | Not used | Added |
+| Color chart removal (ISBI) | Not done | Circle detection, chart replaced with skin pixels | Missing |
+| Superpixel features | Mean CIELAB color + mean (x, y) position | Color and spatial cues (Ahn et al.) | Aligned |
+| Superpixels | SLIC, 100 / 200 / 300 (our choice, not given in the paper) | Multi-scale superpixels | Aligned |
+| Background template | K-means (K1 = 4) on superpixel colors, boundary connectivity per color cluster | K-means (K1 = 4), boundary connectivity per superpixel | Modified |
+| Sparse reconstruction | Lasso, λ = 0.01 | Sparse coding, λ = 0.01 | Matches |
+| Error propagation | Mix each error with its K-means cluster mean (K2 = 8, τ = 0.5) | Context-based error propagation (K2 = 8, τ = 0.5) | Simplified |
+| Brightness saliency | Blue channel, Eqs. 1–3 | Blue channel, Eqs. 1–3 | Matches |
+| Boundary patches | 13 × 13, stride 11 | W = 13, τ1 = 11 | Matches |
+| Saliency fusion | 0.32 × color + 0.68 × brightness | α = 0.32, β = 0.68 | Exact |
+| Wavelet approximation | bior1.1, 2 levels | bior1.1, two decompositions | Matches |
+| Histogram smoothing | bior6.8, 5 levels, 256 bins (with 2 levels, DSC dropped to about 78) | bior6.8, two decompositions, bins not given | Different |
+| Threshold selection | Deepest valley of the smoothed histogram, Otsu if no valley | Global local minimum of the smoothed PDF (method not detailed) | Interpretation |
+| Hole filling | Yes | Yes | Matches |
+| Morphological closing | Yes (7 × 7 ellipse) | Yes (size not given) | Matches |
+| Gaussian center weighting | Normalized coordinates, θ = 0.1 (θ values not directly comparable) | Pixel coordinates, θ = 0.01L | Different |
+| Region selection | Region with the largest Gaussian-weighted area | Largest area after multiplying by the Gaussian mask | Matches |
+| Evaluation metrics | Precision, Recall, Error, DSC, XOR, HM (Eqs. 9–14) | Same | Matches |
+| PH2 ground truth | 256 × 256 masks (Hugging Face copy) scaled up to image size | Original full-resolution masks | Different |
