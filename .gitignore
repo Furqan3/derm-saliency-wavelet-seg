@@ -7,3 +7,7 @@ results/*/masks/
 __pycache__/
 *.pyc
 .ipynb_checkpoints/
+
+# cache of dip-project-3.ipynb (clean images, color saliency maps)
+work_cache/
+data.zip
